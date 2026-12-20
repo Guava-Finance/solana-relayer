@@ -360,81 +360,7 @@ Request a new session each time the widget opens, and never cache or log
 `sessionToken`. Errors return `{ result: "error", message: { error } }` with
 status 400, 401, 405, 429, 500 or 502 (MoneyGram unavailable).
 
-### 1. Create Associated Token Account (ATA)
-
-**Endpoint:** `POST /api/create-ata`
-
-Creates an Associated Token Account for a user. The relayer pays for the account creation fee.
-
-#### Request
-
-```typescript
-{
-  ownerAddress: string;    // Public key of the account owner
-  tokenMint: string;       // Token mint address
-}
-```
-
-#### Headers (Optional)
-```
-IS_ENCRYPTED: YES|NO     // Enable/disable encryption
-Content-Type: application/json
-```
-
-#### Response
-
-**Success (200):**
-```typescript
-{
-  result: "success",
-  message: {
-    ataAddress: string;      // Created ATA address
-    txHash?: string;         // Transaction hash (if created)
-    alreadyExists: boolean;  // Whether ATA already existed
-  }
-}
-```
-
-**Error (400/500):**
-```typescript
-{
-  result: "error",
-  message: {
-    error: Error;           // Error details
-  }
-}
-```
-
-#### Example Usage
-
-```javascript
-// Regular request
-const response = await fetch('/api/create-ata', {
-  method: 'POST',
-  headers: {
-    'Content-Type': 'application/json',
-  },
-  body: JSON.stringify({
-    ownerAddress: "5iip7fcx7b6dAJhGrLDQkS4bxAo8wcweJNUcqsGJz3Se",
-    tokenMint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
-  })
-});
-
-// Encrypted request
-const response = await fetch('/api/create-ata', {
-  method: 'POST',
-  headers: {
-    'Content-Type': 'application/json',
-    'IS_ENCRYPTED': 'YES'
-  },
-  body: JSON.stringify({
-    ownerAddress: "encrypted_owner_address_base64",
-    tokenMint: "encrypted_token_mint_base64"
-  })
-});
-```
-
-### 2. Create Transaction
+### Create Transaction
 
 **Endpoint:** `POST /api/tx`
 
@@ -582,12 +508,6 @@ final decryptedResponse = encryptionService.decryptData(
 
 ## Transaction Flow
 
-### For ATA Creation:
-1. Client calls `/api/create-ata`
-2. Relayer checks if ATA exists
-3. If not, relayer creates and pays for ATA
-4. Returns ATA address and transaction hash
-
 ### For Token Transfers:
 1. Client calls `/api/tx` with transfer details
 2. Relayer creates transaction with required instructions:
@@ -620,6 +540,13 @@ Common error responses:
 
 ## Security Considerations
 
+- The relayer signs every transaction it returns, so never add caller-supplied
+  instructions without a check from `utils/relayerGuard.ts`. `/api/deposit`
+  accepts only Relay.link deposits, token transfers authorised by the sender and
+  memos, and rejects anything that mentions the relayer wallet.
+- Users repay the rent for token accounts opened by `/api/tx`, `/api/deposit`
+  and `/api/swap` in the same transaction.
+
 1. **Relayer Wallet**: Keep the relayer wallet secret key secure and well-funded
 2. **Encryption Keys**: Use strong encryption keys and rotate them regularly
 3. **HTTPS**: Always use HTTPS in production
@@ -647,7 +574,6 @@ const connection = new Connection("https://your-rpc-endpoint.com", "confirmed");
 ### Project Structure
 ```
 ├── pages/api/
-│   ├── create-ata.ts       # ATA creation endpoint
 │   ├── tx.ts               # Transaction creation endpoint
 │   └── encryption-service.ts # Encryption utilities
 ├── .env.local              # Environment variables
@@ -659,11 +585,6 @@ const connection = new Connection("https://your-rpc-endpoint.com", "confirmed");
 Test endpoints using curl or your preferred HTTP client:
 
 ```bash
-# Test ATA creation
-curl -X POST http://localhost:3000/api/create-ata \
-  -H "Content-Type: application/json" \
-  -d '{"ownerAddress":"PublicKey...","tokenMint":"MintAddress..."}'
-
 # Test transaction creation
 curl -X POST http://localhost:3000/api/tx \
   -H "Content-Type: application/json" \

@@ -102,9 +102,13 @@ export async function createMoneygramSession(
   }
 
   if (status < 200 || status >= 300) {
-    const reason = data?.error?.message ?? data?.error ?? data?.message;
+    // e.g. { error: "Forbidden", message: "Partner is pending" }
+    const reason = JSON.stringify({
+      error: data?.error,
+      message: data?.message ?? data?.Message,
+    });
     throw new MoneygramApiError(
-      `Session request rejected with ${status}: ${JSON.stringify(reason)}`
+      `Session request rejected with ${status}: ${reason}`
     );
   }
 

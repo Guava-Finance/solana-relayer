@@ -18,6 +18,7 @@ import {
 import base58 from "bs58";
 import type { NextApiRequest, NextApiResponse } from "next";
 import { createEncryptionMiddleware } from "../../utils/encrytption";
+import { getAtaRent } from "../../utils/ataRent";
 // import { validateSecurity, createSecurityErrorResponse, createEncryptedUnauthorizedResponse } from "../../utils/security";
 // import { createRateLimiter, RateLimitConfigs } from "../../utils/rateLimiter";
 // import { validateRedisBlacklist, addToRedisBlacklist } from "../../utils/redisBlacklist";
@@ -27,9 +28,6 @@ import { createEncryptionMiddleware } from "../../utils/encrytption";
 const MEMO_PROGRAM_ID = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
 const USDC_MINT = new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"); // USDC mint address
 
-const JUPITER_PRICE_API = "https://lite-api.jup.ag/price/v3";
-const SOL_MINT_ADDRESS = "So11111111111111111111111111111111111111112";
-const ATA_RENT_LAMPORTS = 2039280; // rent-exempt minimum for a token account
 const MIN_TRANSFER_AMOUNT = 1_000_000; // 1 USDC minimum net transfer to receiver (6 decimals)
 
 // Priority fee configuration based on network congestion - Optimized for competitive speed
@@ -75,20 +73,6 @@ const encryptionMiddleware = createEncryptionMiddleware(
 
 // const rateLimiter = createRateLimiter(RateLimitConfigs.TRANSACTION);
 // const advancedSecurity = createAdvancedSecurityMiddleware();
-
-/**
- * Fetch current SOL/USDC price from Jupiter price API
- */
-async function getSolPriceInUsdc(): Promise<number> {
-  const response = await fetch(`${JUPITER_PRICE_API}?ids=${SOL_MINT_ADDRESS}`);
-  if (!response.ok) throw new Error(`Jupiter price API error: HTTP ${response.status}`);
-  const data = await response.json();
-  // Response: { "<mint>": { usdPrice: number, ... } }
-  const price = parseFloat(data?.[SOL_MINT_ADDRESS]?.usdPrice);
-  if (!price || isNaN(price) || price <= 0) throw new Error("Invalid SOL price returned from Jupiter");
-  console.log(`[PRICE] SOL/USDC: $${price}`);
-  return price;
-}
 
 /**
  * Detect network congestion based on recent block production and fee levels
@@ -296,6 +280,10 @@ async function txHandler(
       return res.status(500).json(encryptionMiddleware.processResponse({ result: "error", message: "Invalid relayer wallet configuration" }, req.headers));
     }
 
+    // The relayer signs below, so as "sender" its own funds would be spent.
+    if (sender.equals(relayerWallet.publicKey))
+      return res.status(400).json(encryptionMiddleware.processResponse({ result: "error", message: "Sender address is not allowed" }, req.headers));
+
     // ── 4. Connection ────────────────────────────────────────────────────────
     const rpcEndpoint = process.env.ALCHEMY || clusterApiUrl("mainnet-beta");
     const connection = new Connection(rpcEndpoint, { commitment: "confirmed", confirmTransactionInitialTimeout: 60000 });
@@ -327,7 +315,7 @@ async function txHandler(
       senderUsdcBalanceResult,
       congestionResult,
       blockhashResult,
-      solPriceResult,
+      ataRentResult,
       spendNSaveAtaInfoResult,
     ] = await Promise.allSettled([
       connection.getParsedAccountInfo(mint),
@@ -337,7 +325,7 @@ async function txHandler(
       connection.getTokenAccountBalance(senderUsdcAta),
       detectNetworkCongestion(connection),
       connection.getLatestBlockhash('finalized'),
-      getSolPriceInUsdc(),
+      getAtaRent(connection),
       spendNSaveAta ? connection.getAccountInfo(spendNSaveAta) : Promise.resolve(null),
     ]);
 
@@ -363,7 +351,7 @@ async function txHandler(
     if (senderAtaInfoResult.status === 'rejected' || !senderAtaInfoResult.value) {
       return res.status(400).json(encryptionMiddleware.processResponse({
         result: "error",
-        message: "Sender ATA does not exist. Please create it first using the create-ata endpoint with proper authorization."
+        message: "Sender ATA does not exist. Please fund the wallet with this token first."
       }, req.headers));
     }
 
@@ -385,9 +373,11 @@ async function txHandler(
 
     // Per-ATA rent in USDC raw units (from speculatively-fetched Jupiter price)
     let perAtaRentUsdcRaw = 0;
+    let perAtaRentLamports = 0;
     if (receiverNeedsAta || spendNSaveNeedsAta) {
-      if (solPriceResult.status === 'rejected') throw new Error(`Could not fetch SOL price: ${solPriceResult.reason}`);
-      perAtaRentUsdcRaw = Math.ceil((ATA_RENT_LAMPORTS / 1e9) * solPriceResult.value * 1e6);
+      if (ataRentResult.status === 'rejected') throw new Error(`Could not fetch account rent: ${ataRentResult.reason}`);
+      perAtaRentUsdcRaw = ataRentResult.value.usdcRaw;
+      perAtaRentLamports = ataRentResult.value.lamports;
       console.log(`[API] /api/tx - Per-ATA rent: ${(perAtaRentUsdcRaw / 1e6).toFixed(6)} USDC`);
     }
     const ataRentInUsdcRaw = receiverNeedsAta ? perAtaRentUsdcRaw : 0;
@@ -401,7 +391,7 @@ async function txHandler(
     };
 
     let ataCreationCount = (receiverNeedsAta ? 1 : 0) + (spendNSaveNeedsAta ? 1 : 0);
-    let totalAtaCreationCost = ataCreationCount * ATA_RENT_LAMPORTS;
+    let totalAtaCreationCost = ataCreationCount * perAtaRentLamports;
 
     // ── 8. USDC balance + minimum-size check ──────────────────────────────────
     if (mint.equals(USDC_MINT)) {
@@ -437,7 +427,7 @@ async function txHandler(
         console.log(`[API] /api/tx - Dropping spend & save: balance ${available} USDC can't cover amount + fee + savings (${baseRequired + spendNSaveUiUnits} USDC)`);
         dropSpendNSave();
         ataCreationCount = receiverNeedsAta ? 1 : 0;
-        totalAtaCreationCost = ataCreationCount * ATA_RENT_LAMPORTS;
+        totalAtaCreationCost = ataCreationCount * perAtaRentLamports;
       }
 
       if (receiverNeedsAta) {
@@ -458,7 +448,7 @@ async function txHandler(
           console.log(`[API] /api/tx - Dropping spend & save: net after ATA rent (${(spendNSaveRentRaw / 1e6).toFixed(6)} USDC) would be ${(netSpendNSaveRaw / 1e6).toFixed(6)} USDC`);
           dropSpendNSave();
           ataCreationCount = receiverNeedsAta ? 1 : 0;
-          totalAtaCreationCost = ataCreationCount * ATA_RENT_LAMPORTS;
+          totalAtaCreationCost = ataCreationCount * perAtaRentLamports;
         }
       }
     }

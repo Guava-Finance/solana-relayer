@@ -80,10 +80,8 @@ The Solana Relayer Service is a production-grade Next.js serverless application 
 │  ┌──────────────────────────────────┐   │
 │  │      API Endpoint Layer          │   │
 │  │  - /api/tx (Transfers)           │   │
-│  │  - /api/create-ata (Accounts)    │   │
 │  │  - /api/swap (Token Swaps)       │   │
 │  │  - /api/quote (Price Quotes)     │   │
-│  │  - /api/nonce (Durable Nonces)   │   │
 │  │  - /api/get (Account Info)       │   │
 │  └──────────────────────────────────┘   │
 │                  │                       │
@@ -485,101 +483,11 @@ The endpoint creates a transaction with the following instructions (in order):
 
 ---
 
-### 2. Create Associated Token Account
-
-**Endpoint**: `POST /api/create-ata`
-
-**Purpose**: Create an Associated Token Account for a user. The relayer pays the account rent (~0.00203928 SOL).
-
-#### Request Body
-
-```typescript
-interface CreateATARequest {
-  ownerAddress: string;    // ATA owner's public key
-  tokenMint: string;       // Token mint address
-  userSignature: string;   // User's signature (base58)
-  message: string;         // Signed message for verification
-}
-```
-
-#### Anti-Griefing Requirements
-
-To prevent rent extraction attacks, users must sign a specific message:
-
-```typescript
-const message = `Create ATA for ${ownerAddress} with mint ${tokenMint}`;
-const signature = nacl.sign.detached(
-  new TextEncoder().encode(message),
-  userSecretKey
-);
-const userSignature = base58.encode(signature);
-```
-
-#### Example Request
-
-```bash
-curl -X POST https://relayer.example.com/api/create-ata \
-  -H "Content-Type: application/json" \
-  -H "IS_ENCRYPTED: YES" \
-  -H "X-App-ID: com.example.app" \
-  -d '{
-    "ownerAddress": "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU",
-    "tokenMint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
-    "userSignature": "3Bv6cS8...",
-    "message": "Create ATA for 7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU with mint EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
-  }'
-```
-
-#### Response
-
-**Success - Account Created (200 OK)**:
-```json
-{
-  "result": "success",
-  "message": {
-    "ataAddress": "Computed_ATA_Address...",
-    "txHash": "5Y8xZ...",
-    "alreadyExists": false
-  }
-}
-```
-
-**Success - Account Exists (200 OK)**:
-```json
-{
-  "result": "success",
-  "message": {
-    "ataAddress": "Computed_ATA_Address...",
-    "alreadyExists": true
-  }
-}
-```
-
-**Error (400/403)**:
-```json
-{
-  "result": "error",
-  "message": {
-    "error": "Invalid user signature. Cannot create ATA without valid authorization."
-  }
-}
-```
-
-#### Signature Verification Process
-
-1. Decode base58 signature to bytes
-2. Extract user's public key from address
-3. Verify signature against message
-4. Check message format matches expected pattern
-5. Only proceed if signature is valid
-
----
-
-### 3. Token Swap
+### 2. Token Swap
 
 **Endpoint**: `POST /api/swap`
 
-**Purpose**: Execute token swaps using Jupiter DEX aggregator. Automatically creates destination ATA if needed.
+**Purpose**: Execute token swaps using Jupiter DEX aggregator. Opens the USDC account if needed, and the user repays its rent in the same transaction.
 
 #### Request Body
 
@@ -616,7 +524,9 @@ curl -X POST https://relayer.example.com/api/swap \
     "tx": "base58_encoded_versioned_transaction",
     "destinationTokenAccount": "UserUSDC_ATA_Address...",
     "priorityFee": 50000,
-    "networkCongestion": "medium"
+    "networkCongestion": "medium",
+    "ataRentDeductedUsdc": 0.045544,
+    "ataRentDeductedLamports": 0
   }
 }
 ```
@@ -624,34 +534,16 @@ curl -X POST https://relayer.example.com/api/swap \
 #### Swap Flow
 
 1. **Validate Input**: Check sender address and token mint
-2. **Ensure Destination ATA**: Create USDC ATA if doesn't exist
-3. **Detect Network Congestion**: Analyze network performance
-4. **Get Jupiter Quote**: Request optimal swap route
-   ```typescript
-   GET https://lite-api.jup.ag/swap/v1/quote?
-     inputMint=<mint>&
-     outputMint=<USDC>&
-     amount=<amount>&
-     swapMode=ExactIn
-   ```
-5. **Build Swap Transaction**: Request swap transaction from Jupiter
-   ```typescript
-   POST https://lite-api.jup.ag/swap/v1/swap
-   {
-     "userPublicKey": "<user>",
-     "payer": "<relayer>",
-     "prioritizationFeeLamports": {
-       "priorityLevelWithMaxLamports": {
-         "priorityLevel": "high",
-         "maxLamports": 75000
-       }
-     },
-     "destinationTokenAccount": "<userUsdcAta>",
-     "quoteResponse": <quoteData>
-   }
-   ```
-6. **Sign Transaction**: Relayer signs for gas payment
-7. **Return to User**: User signs and submits
+2. **Detect Network Congestion**: Analyze network performance
+3. **Get Jupiter Quote**: `GET /swap/v1/quote`, output always USDC
+4. **Get Jupiter Instructions**: `POST /swap/v1/swap-instructions` with the relayer as `payer`
+5. **Check Instructions**: The relayer may only appear as the payer of the user's token accounts
+6. **Add Rent Repayment**: In SOL for accounts the swap closes again (wrapped SOL), otherwise in USDC from the output
+7. **Sign Transaction**: Relayer signs for gas payment
+8. **Return to User**: User signs and submits
+
+Nothing is sent on-chain by this endpoint. Swaps whose minimum output doesn't
+cover the USDC account rent return 400.
 
 #### Priority Fee Strategy
 
@@ -670,7 +562,7 @@ if (congestion === 'low') {
 
 ---
 
-### 4. Get Swap Quote
+### 3. Get Swap Quote
 
 **Endpoint**: `POST /api/quote`
 
@@ -717,58 +609,7 @@ curl -X POST https://relayer.example.com/api/quote \
 
 ---
 
-### 5. Create Durable Nonce
-
-**Endpoint**: `POST /api/nonce`
-
-**Purpose**: Create a durable transaction nonce for offline signing.
-
-**Use Case**: Allows transactions to be valid indefinitely instead of ~2 minutes.
-
-#### Request Body
-
-```typescript
-interface NonceRequest {
-  // No parameters required
-}
-```
-
-#### Response
-
-**Success (200 OK)**:
-```json
-{
-  "result": "success",
-  "message": {
-    "nonceAccount": "NonceAccountPublicKey...",
-    "nonceAccountAuth": "base58_secret_key..."
-  }
-}
-```
-
-#### Durable Nonce Usage
-
-```typescript
-// 1. Create nonce account
-const { nonceAccount, nonceAccountAuth } = await createNonce();
-
-// 2. Use nonce in transaction
-const transaction = new Transaction();
-transaction.recentBlockhash = nonceValue;
-transaction.add(
-  SystemProgram.nonceAdvance({
-    noncePubkey: nonceAccount,
-    authorizedPubkey: nonceAccountAuth.publicKey
-  })
-);
-
-// 3. Transaction never expires
-// Can be signed offline and submitted later
-```
-
----
-
-### 6. Get Nonce Value
+### 4. Get Nonce Value
 
 **Endpoint**: `POST /api/get`
 
@@ -1640,10 +1481,8 @@ solana-relayer/
 │   ├── index.tsx          # Home page
 │   └── api/               # API endpoints
 │       ├── tx.ts          # Token transfers
-│       ├── create-ata.ts  # ATA creation
 │       ├── swap.ts        # Token swaps
 │       ├── quote.ts       # Swap quotes
-│       ├── nonce.ts       # Nonce creation
 │       └── get.ts         # Get nonce value
 │
 ├── utils/                 # Utility modules
@@ -1653,7 +1492,9 @@ solana-relayer/
 │   ├── rateLimiter.ts     # Rate limiting
 │   ├── redisBlacklist.ts  # Blacklist management
 │   ├── threatDetection.ts # Threat detection
-│   ├── nonce.ts           # Nonce utilities
+│   ├── relayerGuard.ts    # Checks on instructions the relayer signs
+│   ├── ataRent.ts         # Live token account rent
+│   ├── swapTransaction.ts # Swap building and rent repayment
 │   └── ataFarmingDetector.ts # ATA farming detection
 │
 ├── components/            # React components
@@ -1714,12 +1555,6 @@ curl -X POST http://localhost:3000/api/tx \
   -H "IS_ENCRYPTED: YES" \
   -H "X-App-ID: com.example.app.dev" \
   -d @test-data/transfer-request.json
-
-# Test ATA creation
-curl -X POST http://localhost:3000/api/create-ata \
-  -H "Content-Type: application/json" \
-  -H "IS_ENCRYPTED: YES" \
-  -d @test-data/create-ata-request.json
 ```
 
 ### Common Development Tasks
@@ -1864,7 +1699,6 @@ Debug:
 | Endpoint | Target | P95 | P99 |
 |----------|--------|-----|-----|
 | /api/quote | <500ms | <800ms | <1200ms |
-| /api/create-ata | <2s | <3s | <5s |
 | /api/tx | <1.5s | <2.5s | <4s |
 | /api/swap | <3s | <5s | <8s |
 

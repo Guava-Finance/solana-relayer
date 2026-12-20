@@ -10,7 +10,7 @@ import {
 import {
   getAssociatedTokenAddress,
   createTransferInstruction,
-  createAssociatedTokenAccountIdempotentInstruction,
+  createAssociatedTokenAccountInstruction,
   getAccount,
   TokenAccountNotFoundError,
   TokenInvalidAccountOwnerError,
@@ -20,6 +20,8 @@ import {
 import base58 from "bs58";
 import type { NextApiRequest, NextApiResponse } from "next";
 import { createEncryptionMiddleware } from "../../utils/encrytption";
+import { getAtaRent } from "../../utils/ataRent";
+import { assertSafeDepositInstruction, UnsafeInstructionError } from "../../utils/relayerGuard";
 
 interface InstructionKey {
   pubkey: string;
@@ -290,6 +292,14 @@ async function depositHandler(
       }, req.headers));
     }
 
+    // The relayer signs below, so as "sender" its own funds would be spent.
+    if (senderPubkey.equals(relayerWallet.publicKey)) {
+      return res.status(400).json(encryptionMiddleware.processResponse({
+        result: "error",
+        message: "sender_wallet_address is not allowed",
+      }, req.headers));
+    }
+
     const rpcEndpoint =
       process.env.ALCHEMY || clusterApiUrl("mainnet-beta");
     const connection = new Connection(rpcEndpoint, {
@@ -332,15 +342,7 @@ async function depositHandler(
           }
 
           const ix = buildTransactionInstruction(rawIx);
-
-          // Replace any key that matches the relayer pubkey to ensure it is recognized as fee payer signer
-          ix.keys = ix.keys.map((k) => {
-            if (k.pubkey.equals(relayerWallet.publicKey)) {
-              return { ...k, isSigner: true };
-            }
-            return k;
-          });
-
+          assertSafeDepositInstruction(ix, relayerWallet.publicKey, senderPubkey);
           instructions.push(ix);
         }
       }
@@ -356,6 +358,10 @@ async function depositHandler(
     const USDC_MINT = new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
     let ataCreationCost = 0;
     let ataCreationCount = 0;
+    // USDC the sender repays the relayer for opening token accounts.
+    let ataRentChargedRaw = 0;
+    let feeAtaCreated: PublicKey | null = null;
+    const relayerUsdcAta = await getAssociatedTokenAddress(USDC_MINT, relayerWallet.publicKey, true);
 
     if (transactionFee > 0 && feeDestPubkey !== null) {
       const senderAta = await getAssociatedTokenAddress(USDC_MINT, senderPubkey);
@@ -378,18 +384,23 @@ async function depositHandler(
       }
 
       if (!feeDestAtaExists) {
-        const createAtaIx = createAssociatedTokenAccountIdempotentInstruction(
-          relayerWallet.publicKey, // payer (relayer pays ATA creation)
-          feeDestAta,
-          feeDestPubkey,
-          USDC_MINT
+        // The relayer fronts the rent and the sender repays it in USDC in the
+        // same transaction, as on /api/tx.
+        const rent = await getAtaRent(connection);
+        instructions.push(
+          createAssociatedTokenAccountInstruction(
+            relayerWallet.publicKey,
+            feeDestAta,
+            feeDestPubkey,
+            USDC_MINT
+          ),
+          createTransferInstruction(senderAta, relayerUsdcAta, senderPubkey, rent.usdcRaw)
         );
-        instructions.push(createAtaIx);
-        // ATA creation costs ~0.00203928 SOL (2039280 lamports)
-        const ataCostLamports = 2_039_280;
-        ataCreationCost += ataCostLamports;
+        feeAtaCreated = feeDestAta;
+        ataRentChargedRaw += rent.usdcRaw;
+        ataCreationCost += rent.lamports;
         ataCreationCount += 1;
-        console.log(`[API] /api/deposit - Fee destination ATA does not exist, adding creation instruction`);
+        console.log(`[API] /api/deposit - Fee destination ATA does not exist, creating it (${rent.usdcRaw} raw USDC charged to sender)`);
       }
 
       const feeTransferIx = createTransferInstruction(
@@ -404,8 +415,8 @@ async function depositHandler(
 
     // ── Spend & Save ─────────────────────────────────────────────────────────
     // Carve `spend_n_save_percentage` out of `transaction_amount` (raw USDC) and
-    // transfer it to the savings wallet. The relayer pays the savings ATA
-    // creation when it doesn't yet exist (no sender reimbursement).
+    // transfer it to the savings wallet. If the savings ATA doesn't exist yet,
+    // its rent comes out of the savings and goes back to the relayer.
     let spendNSaveBaseRaw = 0;
     let spendNSaveAmountRaw = 0;
     let spendNSaveDropped = false;
@@ -428,7 +439,7 @@ async function depositHandler(
       // pull that plus Relay's bridging fee.
       if (spendNSaveAmountRaw > 0) {
         const depositRaw = Math.max(sumSenderTransfers(body.steps, senderUsdcAta), spendNSaveBaseRaw);
-        const requiredRaw = depositRaw + transactionFee + spendNSaveAmountRaw;
+        const requiredRaw = depositRaw + transactionFee + ataRentChargedRaw + spendNSaveAmountRaw;
 
         let balanceRaw: number | null = null;
         try {
@@ -453,44 +464,52 @@ async function depositHandler(
       if (spendNSaveAmountRaw > 0) {
         const spendNSaveAta = await getAssociatedTokenAddress(USDC_MINT, spendNSaveWallet);
 
-        let spendNSaveAtaExists = false;
-        try {
-          await getAccount(connection, spendNSaveAta);
-          spendNSaveAtaExists = true;
-        } catch (err) {
-          if (
-            err instanceof TokenAccountNotFoundError ||
-            err instanceof TokenInvalidAccountOwnerError
-          ) {
-            spendNSaveAtaExists = false;
-          } else {
-            throw err;
+        // Already created above when fees and savings go to the same wallet.
+        let spendNSaveAtaExists = feeAtaCreated?.equals(spendNSaveAta) ?? false;
+        if (!spendNSaveAtaExists) {
+          try {
+            await getAccount(connection, spendNSaveAta);
+            spendNSaveAtaExists = true;
+          } catch (err) {
+            if (
+              !(err instanceof TokenAccountNotFoundError) &&
+              !(err instanceof TokenInvalidAccountOwnerError)
+            ) {
+              throw err;
+            }
           }
         }
 
-        if (!spendNSaveAtaExists) {
-          instructions.push(
-            createAssociatedTokenAccountIdempotentInstruction(
-              relayerWallet.publicKey, // payer (relayer pays savings ATA creation)
-              spendNSaveAta,
-              spendNSaveWallet,
-              USDC_MINT
-            )
-          );
-          ataCreationCost += 2_039_280;
-          ataCreationCount += 1;
-          console.log(`[API] /api/deposit - Savings ATA does not exist, adding creation instruction (relayer-paid)`);
-        }
+        const savingsRent = spendNSaveAtaExists ? null : await getAtaRent(connection);
+        const savingsRentRaw = savingsRent?.usdcRaw ?? 0;
+        const netSavingsRaw = spendNSaveAmountRaw - savingsRentRaw;
 
-        instructions.push(
-          createTransferInstruction(
-            senderUsdcAta,
-            spendNSaveAta,
-            senderPubkey,
-            spendNSaveAmountRaw
-          )
-        );
-        console.log(`[API] /api/deposit - Appended spend & save transfer: ${spendNSaveAmountRaw} units → ${spendNSaveWallet.toBase58()}`);
+        if (netSavingsRaw <= 0) {
+          console.log(`[API] /api/deposit - Dropping spend & save: ${spendNSaveAmountRaw} raw USDC doesn't cover the savings ATA rent (${savingsRentRaw})`);
+          spendNSaveAmountRaw = 0;
+          spendNSaveDropped = true;
+        } else {
+          if (savingsRent) {
+            instructions.push(
+              createAssociatedTokenAccountInstruction(
+                relayerWallet.publicKey,
+                spendNSaveAta,
+                spendNSaveWallet,
+                USDC_MINT
+              ),
+              createTransferInstruction(senderUsdcAta, relayerUsdcAta, senderPubkey, savingsRentRaw)
+            );
+            ataRentChargedRaw += savingsRentRaw;
+            ataCreationCost += savingsRent.lamports;
+            ataCreationCount += 1;
+            console.log(`[API] /api/deposit - Savings ATA does not exist, creating it (${savingsRentRaw} raw USDC taken from savings)`);
+          }
+
+          instructions.push(
+            createTransferInstruction(senderUsdcAta, spendNSaveAta, senderPubkey, netSavingsRaw)
+          );
+          console.log(`[API] /api/deposit - Appended spend & save transfer: ${netSavingsRaw} units → ${spendNSaveWallet.toBase58()}`);
+        }
       } else if (!spendNSaveDropped) {
         console.log(`[API] /api/deposit - Skipping spend & save: transaction_amount missing/invalid or computed savings is 0`);
       }
@@ -536,9 +555,7 @@ async function depositHandler(
     const priorityFeeCost = Math.ceil((priorityFee * computeUnits) / 1_000_000);
     const estimatedTotalCost = baseFee + priorityFeeCost + ataCreationCost;
 
-    // Convert ATA creation cost from lamports to USDC (approximate, using a fixed SOL/USDC rate is not reliable;
-    // returning 0 here — caller should factor this in separately if needed)
-    const ataCreationCostInUsdc = 0;
+    const ataCreationCostInUsdc = ataRentChargedRaw / 1e6;
 
     console.log(`[API] /api/deposit - Transaction created successfully`);
     console.log(`[API] /api/deposit - Priority fee: ${priorityFee} microlamports`);
@@ -555,7 +572,7 @@ async function depositHandler(
         ataCreationCost,
         ataCreationCount,
         ataCreationCostInUsdc,
-        senderPaysAtaCreation: false,
+        senderPaysAtaCreation: ataRentChargedRaw > 0,
         spendNSaveAmountUsdc: spendNSaveAmountRaw / 1e6,
         spendNSaveAmountRaw,
         spendNSaveBaseAmountRaw: spendNSaveBaseRaw,
@@ -563,6 +580,13 @@ async function depositHandler(
       },
     }, req.headers));
   } catch (error) {
+    if (error instanceof UnsafeInstructionError) {
+      console.warn(`[API] /api/deposit - Refused to sign: ${error.message}`);
+      return res.status(400).json(encryptionMiddleware.processResponse({
+        result: "error",
+        message: error.message,
+      }, req.headers));
+    }
     console.error(`[API] /api/deposit - Error:`, error);
 
     const errorMessage =

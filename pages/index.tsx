@@ -28,7 +28,6 @@ import toast from "react-hot-toast";
 import { ConnectWallet } from "../components/ct";
 import ModalComponent from "../components/modal";
 import styles from "../styles/Home.module.css";
-import createDurableNonce from "../utils/nonce";
 
 const Home: NextPage = () => {
   const [address, setAddress] = useState("");

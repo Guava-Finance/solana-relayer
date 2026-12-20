@@ -52,6 +52,10 @@ AES_ENCRYPTION_IV=exact-16-bytes!! # Must be exactly 16 characters
 # Optional: PAJ On-Ramp API Key
 PAJ_BUSINESS_API_KEY=your_paj_business_api_key
 PAJ_ENVIRONMENT=production # or "staging" (default: "production")
+
+# Optional: MoneyGram Ramps secret key. The prefix selects the environment:
+# ramps_sk_sbox_... uses the sandbox, ramps_sk_prod_... uses production.
+MONEYGRAM_SECRET_KEY=your_moneygram_secret_key
 ```
 
 5. Run the development server:
@@ -313,6 +317,48 @@ Creates a new on-ramp order.
 **Note:** All on-ramp endpoints support optional encryption via the `IS_ENCRYPTED: YES` header, consistent with other API endpoints.
 
 ---
+
+### MoneyGram Session
+
+**Endpoint:** `POST /api/moneygram/session`
+
+Creates a MoneyGram Ramps widget session for a Solana wallet. The request must
+be encrypted (`IS_ENCRYPTED: YES`), like the on-ramp endpoints.
+
+**Request:**
+```typescript
+{
+  walletAddress: string; // Solana address the session is for
+  timestamp: number;     // Unix time in milliseconds, within 5 minutes of now
+  signature: string;     // base58 ed25519 signature by walletAddress
+}
+```
+
+The wallet signs this exact UTF-8 text, with `\n` line breaks and no trailing
+newline. It proves the caller owns the wallet, because a session can open that
+wallet's saved KYC profile and transactions.
+
+```
+Guava MoneyGram session
+wallet: <walletAddress>
+timestamp: <timestamp>
+```
+
+**Response:**
+```typescript
+{
+  result: "success",
+  message: {
+    sessionToken: string; // expires after 1 hour
+    sessionId: string;
+    widgetUrl: string;    // load this in the WebView
+  }
+}
+```
+
+Request a new session each time the widget opens, and never cache or log
+`sessionToken`. Errors return `{ result: "error", message: { error } }` with
+status 400, 401, 405, 429, 500 or 502 (MoneyGram unavailable).
 
 ### 1. Create Associated Token Account (ATA)
 
@@ -646,6 +692,7 @@ Ensure environment variables are properly set:
 - `AES_ENCRYPTION_KEY`: Encryption key (if using encryption)
 - `AES_ENCRYPTION_IV`: 16-byte encryption IV (if using encryption)
 - `PAJ_BUSINESS_API_KEY`: PAJ on-ramp business API key (if using on-ramp endpoints)
+- `MONEYGRAM_SECRET_KEY`: MoneyGram Ramps secret key (if using the MoneyGram endpoint)
 
 ## Support
 

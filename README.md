@@ -56,6 +56,10 @@ PAJ_ENVIRONMENT=production # or "staging" (default: "production")
 # Optional: MoneyGram Ramps secret key. The prefix selects the environment:
 # ramps_sk_sbox_... uses the sandbox, ramps_sk_prod_... uses production.
 MONEYGRAM_SECRET_KEY=your_moneygram_secret_key
+
+# Optional: lets the backend call POST /api/x402/build. At least 32 characters;
+# the backend holds the same value.
+X402_API_KEY=a_long_random_secret
 ```
 
 5. Run the development server:
@@ -360,6 +364,49 @@ Request a new session each time the widget opens, and never cache or log
 `sessionToken`. Errors return `{ result: "error", message: { error } }` with
 status 400, 401, 405, 429, 500 or 502 (MoneyGram unavailable).
 
+### x402 Payment
+
+**Endpoint:** `POST /api/x402/build`
+
+Forms an x402 `exact` USDC payment on Solana for a wallet to sign. **Server to
+server:** the backend calls it with header `X-Api-Key: <X402_API_KEY>`, as plain
+JSON (not encrypted). The app never calls it. The relayer doesn't sign or send
+anything: the user's wallet signs in the app, and the seller's payment service
+adds the fee payer's signature and submits it.
+
+**Request:**
+```typescript
+{
+  payer: string;             // the user's wallet
+  requirements: object;      // one `accepts` entry from the seller's 402, unchanged
+  max_amount_atomic: number; // the price the user approved, in USDC units (6 decimals)
+}
+```
+
+The relayer checks that `requirements` is `scheme: "exact"` on this deployment's
+network (`solana` or `solana-devnet`), in USDC with 6 decimals, and at most
+`max_amount_atomic`. **Checking that `payTo` is the right seller is the caller's
+job.** On devnet, if `payTo` has no USDC account, the relayer opens it once with
+its own SOL.
+
+**Response `200`:**
+```typescript
+{
+  transaction: string;             // base64 v0 transaction; no signatures yet
+  network: string;                 // "solana" | "solana-devnet"
+  amount_atomic: number;
+  slot: number;                    // the payment can't have landed before this
+  last_valid_block_height: number; // after this it can never land
+}
+```
+
+The transaction holds exactly: set compute unit limit, set compute unit price
+(random 1–10,000), `TransferChecked` of `maxAmountRequired` from the payer's USDC
+account to `payTo`'s, with `extra.feePayer` as fee payer. Errors are
+`{ error }` with 400 (bad input), 401 (wrong or missing key), 405, 409 (price
+above `max_amount_atomic`), 422 (payer or receiver has no USDC account), 503
+(devnet: couldn't open the receiver's account; the relayer needs SOL) or 500.
+
 ### Create Transaction
 
 **Endpoint:** `POST /api/tx`
@@ -620,6 +667,7 @@ Ensure environment variables are properly set:
 - `AES_ENCRYPTION_IV`: 16-byte encryption IV (if using encryption)
 - `PAJ_BUSINESS_API_KEY`: PAJ on-ramp business API key (if using on-ramp endpoints)
 - `MONEYGRAM_SECRET_KEY`: MoneyGram Ramps secret key (if using the MoneyGram endpoint)
+- `X402_API_KEY`: shared with the backend, for `POST /api/x402/build`
 
 ## Support
 

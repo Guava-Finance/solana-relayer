@@ -5,7 +5,6 @@ import {
   Transaction,
   TransactionInstruction,
   ComputeBudgetProgram,
-  clusterApiUrl,
 } from "@solana/web3.js";
 import {
   getAssociatedTokenAddress,
@@ -20,6 +19,7 @@ import {
 import base58 from "bs58";
 import type { NextApiRequest, NextApiResponse } from "next";
 import { createEncryptionMiddleware } from "../../utils/encrytption";
+import { getRpcEndpoint, getUsdcMint } from "../../utils/network";
 import { getAtaRent } from "../../utils/ataRent";
 import { assertSafeDepositInstruction, UnsafeInstructionError } from "../../utils/relayerGuard";
 
@@ -300,8 +300,7 @@ async function depositHandler(
       }, req.headers));
     }
 
-    const rpcEndpoint =
-      process.env.ALCHEMY || clusterApiUrl("mainnet-beta");
+    const rpcEndpoint = getRpcEndpoint();
     const connection = new Connection(rpcEndpoint, {
       commitment: "confirmed",
     });
@@ -355,7 +354,7 @@ async function depositHandler(
       }, req.headers));
     }
 
-    const USDC_MINT = new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+    const USDC_MINT = new PublicKey(getUsdcMint());
     let ataCreationCost = 0;
     let ataCreationCount = 0;
     // USDC the sender repays the relayer for opening token accounts.

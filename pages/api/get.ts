@@ -4,6 +4,7 @@ import { Connection, NonceAccount, PublicKey } from "@solana/web3.js";
 import { NextApiRequest, NextApiResponse } from "next";
 import { validateSecurity, createSecurityErrorResponse } from "../../utils/security";
 import { createEncryptionMiddleware } from "../../utils/encrytption";
+import { getRpcEndpoint } from "../../utils/network";
 import { createRateLimiter, RateLimitConfigs } from "../../utils/rateLimiter";
 
 const encryptionMiddleware = createEncryptionMiddleware(
@@ -47,7 +48,7 @@ async function getNonceAccount(
       return; // Rate limit exceeded, response already sent
     }
 
-    const con = new Connection(process.env.ALCHEMY!, { commitment: "recent" });
+    const con = new Connection(getRpcEndpoint(), { commitment: "recent" });
     const data = await con.getAccountInfo(new PublicKey(address), {
       commitment: "recent",
     });

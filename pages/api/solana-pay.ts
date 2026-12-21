@@ -3,8 +3,9 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { PublicKey } from "@solana/web3.js";
 import base58 from "bs58";
+import { getUsdcMint } from "../../utils/network";
 
-const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const USDC_MINT = getUsdcMint();
 const GUAVA_LOGO_URL = "https://res.cloudinary.com/oghenekparobor/image/upload/v1766849906/Group_14161_xuqla5.png";
 const GUAVA_ICON_URL = "https://res.cloudinary.com/oghenekparobor/image/upload/v1766849906/Group_14161_xuqla5.png";
 

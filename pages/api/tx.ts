@@ -6,7 +6,6 @@ import {
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
 import {
-  clusterApiUrl,
   Connection,
   Keypair,
   PublicKey,
@@ -18,6 +17,7 @@ import {
 import base58 from "bs58";
 import type { NextApiRequest, NextApiResponse } from "next";
 import { createEncryptionMiddleware } from "../../utils/encrytption";
+import { getRpcEndpoint, getUsdcMint } from "../../utils/network";
 import { getAtaRent } from "../../utils/ataRent";
 // import { validateSecurity, createSecurityErrorResponse, createEncryptedUnauthorizedResponse } from "../../utils/security";
 // import { createRateLimiter, RateLimitConfigs } from "../../utils/rateLimiter";
@@ -26,7 +26,7 @@ import { getAtaRent } from "../../utils/ataRent";
 // import { getCachedAtaFarmingAnalysis } from "../../utils/ataFarmingDetector";
 
 const MEMO_PROGRAM_ID = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
-const USDC_MINT = new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"); // USDC mint address
+const USDC_MINT = new PublicKey(getUsdcMint());
 
 const MIN_TRANSFER_AMOUNT = 1_000_000; // 1 USDC minimum net transfer to receiver (6 decimals)
 
@@ -285,7 +285,7 @@ async function txHandler(
       return res.status(400).json(encryptionMiddleware.processResponse({ result: "error", message: "Sender address is not allowed" }, req.headers));
 
     // ── 4. Connection ────────────────────────────────────────────────────────
-    const rpcEndpoint = process.env.ALCHEMY || clusterApiUrl("mainnet-beta");
+    const rpcEndpoint = getRpcEndpoint();
     const connection = new Connection(rpcEndpoint, { commitment: "confirmed", confirmTransactionInitialTimeout: 60000 });
 
     // ── 5. PHASE 1: Derive all ATAs in parallel (local crypto, no RPC) ───────

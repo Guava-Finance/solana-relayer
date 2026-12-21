@@ -1,6 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import {
-  clusterApiUrl,
   Connection,
   Keypair,
   PublicKey
@@ -9,6 +8,7 @@ import { getAssociatedTokenAddress } from "@solana/spl-token";
 import base58 from "bs58";
 
 import { createEncryptionMiddleware } from "../../utils/encrytption";
+import { getRpcEndpoint, getUsdcMint } from "../../utils/network";
 import { UnsafeInstructionError } from "../../utils/relayerGuard";
 import { buildSwapTransaction, SwapError } from "../../utils/swapTransaction";
 // import { validateSecurity, createSecurityErrorResponse, createEncryptedUnauthorizedResponse } from "../../utils/security";
@@ -39,7 +39,7 @@ const encryptionMiddleware = createEncryptionMiddleware(
 // const rateLimiter = createRateLimiter(RateLimitConfigs.TRANSACTION);
 // const advancedSecurity = createAdvancedSecurityMiddleware();
 
-const USDC_MINT = new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+const USDC_MINT = new PublicKey(getUsdcMint());
 
 function truncateForLog(input: any, max: number = 2000): string {
   try {
@@ -234,7 +234,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
     const relayerWallet = Keypair.fromSecretKey(base58.decode(process.env.WALLET));
     console.log(`[SWAP] Relayer pubkey: ${relayerWallet.publicKey.toBase58()}`);
 
-    const rpcEndpoint = process.env.ALCHEMY || clusterApiUrl("mainnet-beta");
+    const rpcEndpoint = getRpcEndpoint();
     const connection = new Connection(rpcEndpoint, {
       commitment: "confirmed",
       confirmTransactionInitialTimeout: 60000

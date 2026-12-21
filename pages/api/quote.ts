@@ -1,9 +1,9 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { PublicKey } from "@solana/web3.js";
 import { createEncryptionMiddleware } from "../../utils/encrytption";
+import { getUsdcMint } from "../../utils/network";
 
-// Fixed USDC mint address
-const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const USDC_MINT = getUsdcMint();
 
 const encryptionMiddleware = createEncryptionMiddleware(
   process.env.AES_ENCRYPTION_KEY || "default-key",

@@ -7,6 +7,26 @@ export interface SecurityValidationResult {
 }
 
 /**
+ * App IDs allowed in X-App-ID. Comma-separated ALLOWED_APP_IDS env var; when
+ * unset, the real bundle IDs plus the legacy 'com.example.app' that app
+ * versions released before the switch still send. Drop the legacy value from
+ * ALLOWED_APP_IDS once those versions are gone.
+ */
+export const DEFAULT_ALLOWED_APP_IDS = [
+  'finance.guava.ios',
+  'finance.guava.android',
+  'com.example.app',
+];
+
+export function allowedAppIds(): Set<string> {
+  const configured = (process.env.ALLOWED_APP_IDS || '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
+  return new Set(configured.length ? configured : DEFAULT_ALLOWED_APP_IDS);
+}
+
+/**
  * Validates security requirements for API requests
  * - Checks if encryption is enabled (is_encrypted header must be 'yes')
  * - Validates X-App-ID header matches expected value
@@ -26,7 +46,6 @@ export function validateSecurity(req: NextApiRequest): SecurityValidationResult 
 
   // Check X-App-ID header
   const appId = headers['x-app-id'] || headers['X-App-ID'] || headers['X-APP-ID'];
-  const expectedAppId = 'com.example.app';
 
   if (!appId) {
     return {
@@ -35,10 +54,12 @@ export function validateSecurity(req: NextApiRequest): SecurityValidationResult 
     };
   }
 
-  if (appId !== expectedAppId) {
+  // Never echo the allowed values back: that tells any caller what to send.
+  if (typeof appId !== 'string' || !allowedAppIds().has(appId)) {
+    console.warn(`[Security] Rejected X-App-ID: ${String(appId).slice(0, 64)}`);
     return {
       isValid: false,
-      error: `Invalid source. Expected '${expectedAppId}', received '${appId}'.`
+      error: "Invalid source."
     };
   }
 

@@ -377,8 +377,14 @@ Creates a transaction for token transfers with optional fees and memo. Returns a
   transactionFee?: number;        // Optional: Fee amount
   transactionFeeAddress?: string; // Optional: Fee recipient address
   narration?: string;             // Optional: Transaction memo/description
+  exact_amount?: boolean;         // Optional: receiver gets exactly `amount` (see below)
 }
 ```
+
+If the receiver has no USDC account, the rent for opening it is taken out of
+`amount`. With `exact_amount: true` the sender pays it on top instead. The
+response then has `exactAmount: true` and the extra cost in `ataRentAddedRaw` /
+`ataRentAddedUsdc`. MoneyGram withdrawals use this.
 
 #### Headers (Optional)
 ```

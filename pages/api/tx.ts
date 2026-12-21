@@ -60,6 +60,9 @@ type Data = {
     ataCreationCount?: number;
     ataRentDeductedUsdc?: number;
     ataRentDeductedRaw?: number;
+    exactAmount?: boolean;
+    ataRentAddedUsdc?: number;
+    ataRentAddedRaw?: number;
     spendNSaveAmountUsdc?: number;
     spendNSaveAmountRaw?: number;
   }
@@ -224,7 +227,11 @@ async function txHandler(
       throw error;
     }
 
-    const { senderAddress, receiverAddress, tokenMint, amount, transactionFee, transactionFeeAddress, narration, spend_n_save_wallet, spend_n_save_percentage } = processedBody;
+    const { senderAddress, receiverAddress, tokenMint, amount, transactionFee, transactionFeeAddress, narration, spend_n_save_wallet, spend_n_save_percentage, exact_amount } = processedBody;
+
+    // Opt-in: the receiver gets exactly `amount`, and the sender pays any receiver
+    // account rent on top (e.g. MoneyGram deposits, which must match a quote).
+    const exactAmount = exact_amount === true || exact_amount === 'true';
 
     // ── 1. Field validation (sync, zero I/O) ─────────────────────────────────
     if (!senderAddress || typeof senderAddress !== 'string')
@@ -381,6 +388,9 @@ async function txHandler(
       console.log(`[API] /api/tx - Per-ATA rent: ${(perAtaRentUsdcRaw / 1e6).toFixed(6)} USDC`);
     }
     const ataRentInUsdcRaw = receiverNeedsAta ? perAtaRentUsdcRaw : 0;
+    // Rent comes out of the receiver's USDC, unless exact_amount puts it on top.
+    const rentAddedRaw = exactAmount && mint.equals(USDC_MINT) ? ataRentInUsdcRaw : 0;
+    const rentDeductedRaw = ataRentInUsdcRaw - rentAddedRaw;
     let spendNSaveRentRaw = spendNSaveNeedsAta ? perAtaRentUsdcRaw : 0;
 
     // Drop spend & save entirely (instead of failing the whole tx) when it can't fit.
@@ -409,12 +419,16 @@ async function txHandler(
       }
 
       const senderUsdcBalance = senderUsdcBalanceResult.value;
-      console.log(`[API] /api/tx - Sender USDC: ${senderUsdcBalance.value.uiAmount} | rent deducted: ${(ataRentInUsdcRaw / 1e6).toFixed(6)}`);
+      console.log(`[API] /api/tx - Sender USDC: ${senderUsdcBalance.value.uiAmount} | rent deducted: ${(rentDeductedRaw / 1e6).toFixed(6)} | rent added: ${(rentAddedRaw / 1e6).toFixed(6)}`);
 
       // Rent is deducted from transfer amounts — base need is amount + fee
-      // (each ATA rent is reimbursed out of its own transfer, not added on top).
+      // (each ATA rent is reimbursed out of its own transfer, not added on top),
+      // plus the receiver's rent for exact_amount.
       const available = senderUsdcBalance.value.uiAmount;
-      const baseRequired = amountInUiUnits + feeInUiUnits;
+      // Summed in raw units: decimals could make an exactly sufficient balance fail.
+      const baseRequired = rentAddedRaw > 0
+        ? (amountInRawUnits + feeInRawUnits + rentAddedRaw) / 1e6
+        : amountInUiUnits + feeInUiUnits;
       if (available === null || available < baseRequired) {
         return res.status(400).json(encryptionMiddleware.processResponse({
           result: "error",
@@ -431,11 +445,11 @@ async function txHandler(
       }
 
       if (receiverNeedsAta) {
-        const netTransferRaw = amountInRawUnits - ataRentInUsdcRaw;
+        const netTransferRaw = amountInRawUnits - rentDeductedRaw;
         if (netTransferRaw < MIN_TRANSFER_AMOUNT) {
           return res.status(400).json(encryptionMiddleware.processResponse({
             result: "error",
-            message: `Amount too small: after deducting ATA rent (${(ataRentInUsdcRaw / 1e6).toFixed(6)} USDC), receiver would get ${(netTransferRaw / 1e6).toFixed(6)} USDC, below the minimum of ${MIN_TRANSFER_AMOUNT / 1e6} USDC`
+            message: `Amount too small: after deducting ATA rent (${(rentDeductedRaw / 1e6).toFixed(6)} USDC), receiver would get ${(netTransferRaw / 1e6).toFixed(6)} USDC, below the minimum of ${MIN_TRANSFER_AMOUNT / 1e6} USDC`
           }, req.headers));
         }
       }
@@ -476,9 +490,10 @@ async function txHandler(
       }
     }
 
-    // Main transfer: receiver gets (amount − rent) for USDC+ATA case, full amount otherwise
+    // Main transfer: receiver gets (amount − rent) for USDC+ATA case, full amount
+    // otherwise and with exact_amount
     const netTransferAmount = receiverNeedsAta && mint.equals(USDC_MINT)
-      ? amountInRawUnits - ataRentInUsdcRaw
+      ? amountInRawUnits - rentDeductedRaw
       : amountInRawUnits;
     instructions.push(createTransferInstruction(senderAta, receiverAta, sender, netTransferAmount));
 
@@ -539,8 +554,12 @@ async function txHandler(
         estimatedTotalCost,
         ataCreationCost: totalAtaCreationCost,
         ataCreationCount,
-        ataRentDeductedUsdc: (ataRentInUsdcRaw + spendNSaveRentRaw) / 1e6,
-        ataRentDeductedRaw: ataRentInUsdcRaw + spendNSaveRentRaw,
+        ataRentDeductedUsdc: (rentDeductedRaw + spendNSaveRentRaw) / 1e6,
+        ataRentDeductedRaw: rentDeductedRaw + spendNSaveRentRaw,
+        // `exactAmount` lets the app tell this relayer honours exact_amount.
+        exactAmount,
+        ataRentAddedUsdc: rentAddedRaw / 1e6,
+        ataRentAddedRaw: rentAddedRaw,
         spendNSaveAmountUsdc: spendNSaveRaw / 1e6,
         spendNSaveAmountRaw: spendNSaveRaw,
       },
